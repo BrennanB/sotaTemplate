@@ -130,6 +130,11 @@ tasks.register('benchmark', Test) {
     outputs.upToDateWhen { false }
     // ./gradlew benchmark -Pseeds=1,2,3 overrides the default seeds
     if (project.hasProperty('seeds')) systemProperty 'benchmark.seeds', project.property('seeds')
+    if (project.hasProperty('only')) systemProperty 'stress.only', project.property('only')
+    if (project.hasProperty('noReloc')) systemProperty 'stress.noReloc', 'true'
+    if (project.hasProperty('cfg')) systemProperty 'stress.cfg', project.property('cfg')
+    if (project.hasProperty('anneal')) systemProperty 'stress.anneal', project.property('anneal')
+    if (project.hasProperty('mountStep')) systemProperty 'stress.mountStepDeg', project.property('mountStep')
 }
 wpi.java.configureTestTasks(tasks.named('benchmark').get())
 

@@ -305,6 +305,8 @@ class SlamEstimatorTest {
       var config = new SlamConfig();
       config.useCorners = useCorners;
       config.solver = solvers[k];
+      // autodiff has no mount states
+      config.calibrateMounts = false;
       config.maxIterations = 30;
       config.solveLatencyLoops = 0;
       results[k] = run(true, 10.0, layout(), config);

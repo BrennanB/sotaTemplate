@@ -42,6 +42,18 @@ final class GaussNewtonSolver {
   private final int offsetIndex;
   private final int scaleIndex;
 
+  /**
+   * First of three (roll, pitch, yaw) mount steps per camera, or -1 when mounts aren't calibrated.
+   * Each step is a small rotation in the camera's own frame on top of its current correction.
+   */
+  final int mountIndex;
+
+  /** Per camera: how far one solve may move its mount correction, 1 sigma (set before solving). */
+  double[] mountStepStdDevs;
+
+  /** Per camera: the (roll, pitch, yaw) correction already applied to its mount. */
+  private final double[][] priorMount;
+
   /** Per camera: the rows of its inverse mount rotation (camera frame from robot frame). */
   private final double[][] ex;
 
@@ -54,9 +66,9 @@ final class GaussNewtonSolver {
   private final double[] g;
   final double[] state;
 
-  // Scratch for one factor: up to 2 residuals over up to 7 variables
-  private final int[] vars = new int[7];
-  private final double[][] jac = new double[2][7];
+  // Scratch for one factor: up to 2 residuals over up to 9 variables
+  private final int[] vars = new int[9];
+  private final double[][] jac = new double[2][9];
   private final double[] res = new double[2];
 
   GaussNewtonSolver(
@@ -70,7 +82,8 @@ final class GaussNewtonSolver {
       double anchorVarTrans,
       double anchorVarRot,
       double gyroOffset,
-      double odometryScale) {
+      double odometryScale,
+      Rotation3d[] mountCorrections) {
     this.keyframes = keyframes;
     this.active = active;
     this.config = config;
@@ -91,7 +104,14 @@ final class GaussNewtonSolver {
       tagIndex.put(id, config.mapTags ? next : -1);
       if (config.mapTags) next += 3;
     }
+    mountIndex = config.calibrateMounts ? next : -1;
+    if (config.calibrateMounts) next += 3 * cameras.length;
     dim = next;
+    priorMount = new double[cameras.length][];
+    for (int c = 0; c < cameras.length; c++) {
+      var r = mountCorrections[c];
+      priorMount[c] = new double[] {r.getX(), r.getY(), r.getZ()};
+    }
 
     ex = new double[cameras.length][];
     ey = new double[cameras.length][];
@@ -247,6 +267,28 @@ final class GaussNewtonSolver {
     // Weak regularizer on the gyro offset, and the odometry scale around 1
     cost += prior(x, offsetIndex, priorGyroOffset, 1.0 / config.unknownStdDevRad, linearize);
     cost += prior(x, scaleIndex, 1.0, 1.0 / config.odometryScaleStdDev, linearize);
+
+    // Mount steps: small per solve, and the total correction small (small-angle sum)
+    if (mountIndex >= 0) {
+      for (int c = 0; c < cameras.length; c++) {
+        for (int k = 0; k < 3; k++) {
+          int m = mountIndex + 3 * c + k;
+          cost += prior(x, m, 0.0, 1.0 / mountStepStdDevs[c], linearize);
+          cost += prior(x, m, -priorMount[c][k], 1.0 / config.mountPriorStdDevRad, linearize);
+        }
+      }
+      // A yaw shared by every camera is indistinguishable from the robot's heading, so the mean
+      // camera yaw correction is pinned at zero: the cameras define the heading on average
+      int cams = cameras.length;
+      double w = 1.0 / (1e-4 * cams);
+      res[0] = 0.0;
+      for (int c = 0; c < cams; c++) {
+        vars[c] = mountIndex + 3 * c + 2;
+        res[0] += (priorMount[c][2] + x[vars[c]]) * w;
+        jac[0][c] = w;
+      }
+      cost += factor(1, cams, false, linearize);
+    }
 
     // Gyro factors
     double gyroInv = 1.0 / config.gyroStdDevRad;
@@ -404,6 +446,28 @@ final class GaussNewtonSolver {
     return cost;
   }
 
+  /** The mount-inverse matrix (columns e0, e1, e2) times v. */
+  private static double[] mountTimes(double[] e0, double[] e1, double[] e2, Translation3d v) {
+    double[] out = new double[3];
+    for (int r = 0; r < 3; r++) out[r] = v.getX() * e0[r] + v.getY() * e1[r] + v.getZ() * e2[r];
+    return out;
+  }
+
+  /** Jacobian column m of the normalized projection, given how the camera-frame point moves. */
+  private void projectionRow(
+      int m,
+      double pcx,
+      double pcy,
+      double pcz,
+      double inv,
+      double sigmaInv,
+      double dpcx,
+      double dpcy,
+      double dpcz) {
+    jac[0][m] = (pcy * dpcx - pcx * dpcy) * inv * inv * sigmaInv;
+    jac[1][m] = (pcx * dpcz - pcz * dpcx) * inv * inv * sigmaInv;
+  }
+
   /** Bearing (and range, if trusted) to the tag center. */
   private double centerFactors(
       double[] x,
@@ -509,8 +573,34 @@ final class GaussNewtonSolver {
       vars[4] = t + 1;
       vars[5] = t + 2;
     }
+    int m0 = mountIndex >= 0 ? mountIndex + 3 * ci : -1;
+    double rx = 0.0;
+    double ry = 0.0;
+    double rz = 0.0;
+    if (m0 >= 0) {
+      for (int k = 0; k < 3; k++) vars[count + k] = m0 + k;
+      rx = x[m0];
+      ry = x[m0 + 1];
+      rz = x[m0 + 2];
+    }
     double[] du = new double[6];
     double[] dv = new double[6];
+
+    // The chassis tilt at this keyframe (from the IMU) turns robot-frame vectors before the mount:
+    // a0..a2 are the columns of (mount inverse)·(tilt inverse), b the mount offset in the camera
+    Keyframe kf = keyframes.get(i);
+    double[] a0 = e0;
+    double[] a1 = e1;
+    double[] a2 = e2;
+    if (kf.roll != 0.0 || kf.pitch != 0.0) {
+      Rotation3d untilt = new Rotation3d(kf.roll, kf.pitch, 0.0).inverse();
+      a0 = mountTimes(e0, e1, e2, new Translation3d(1, 0, 0).rotateBy(untilt));
+      a1 = mountTimes(e0, e1, e2, new Translation3d(0, 1, 0).rotateBy(untilt));
+      a2 = mountTimes(e0, e1, e2, new Translation3d(0, 0, 1).rotateBy(untilt));
+    }
+    double bx = tx * e0[0] + ty * e1[0] + tz * e2[0];
+    double by = tx * e0[1] + ty * e1[1] + tz * e2[1];
+    double bz = tx * e0[2] + ty * e1[2] + tz * e2[2];
 
     double cost = 0.0;
     for (int k = 0; k < 4; k++) {
@@ -520,21 +610,25 @@ final class GaussNewtonSolver {
       double wy = ly + sy * q.getX() + cy * q.getY();
       double dx = wx - x[3 * i];
       double dy = wy - x[3 * i + 1];
-      double u = c * dx + s * dy - tx;
-      double v = c * dy - s * dx - ty;
-      double w = lm.z + q.getZ() - tz;
-      // Corner in the camera frame (X forward, Y left, Z up)
-      double pcx = u * e0[0] + v * e1[0] + w * e2[0];
-      double pcy = u * e0[1] + v * e1[1] + w * e2[1];
-      double pcz = u * e0[2] + v * e1[2] + w * e2[2];
+      // Corner relative to the robot origin, in the untilted robot frame
+      double u = c * dx + s * dy;
+      double v = c * dy - s * dx;
+      double w = lm.z + q.getZ();
+      // Corner in the camera frame (X forward, Y left, Z up), then the mount step: p + p × r
+      double nx = u * a0[0] + v * a1[0] + w * a2[0] - bx;
+      double ny = u * a0[1] + v * a1[1] + w * a2[1] - by;
+      double nz = u * a0[2] + v * a1[2] + w * a2[2] - bz;
+      double pcx = nx + ny * rz - nz * ry;
+      double pcy = ny + nz * rx - nx * rz;
+      double pcz = nz + nx * ry - ny * rx;
 
       // d(u, v) per variable: x, y, θ, then lx, ly, lyaw
       du[0] = -c;
       dv[0] = s;
       du[1] = -s;
       dv[1] = -c;
-      du[2] = v + ty;
-      dv[2] = -(u + tx);
+      du[2] = v;
+      dv[2] = -u;
       if (t >= 0) {
         double dwx = -(wy - ly);
         double dwy = wx - lx;
@@ -553,13 +647,29 @@ final class GaussNewtonSolver {
       res[0] = (a - measured[2 * k]) * sigmaInv;
       res[1] = (b - measured[2 * k + 1]) * sigmaInv;
       for (int m = 0; m < count; m++) {
-        double dpcx = du[m] * e0[0] + dv[m] * e1[0];
-        double dpcy = du[m] * e0[1] + dv[m] * e1[1];
-        double dpcz = du[m] * e0[2] + dv[m] * e1[2];
-        jac[0][m] = (pcy * dpcx - pcx * dpcy) * inv * inv * sigmaInv;
-        jac[1][m] = (pcx * dpcz - pcz * dpcx) * inv * inv * sigmaInv;
+        double dnx = du[m] * a0[0] + dv[m] * a1[0];
+        double dny = du[m] * a0[1] + dv[m] * a1[1];
+        double dnz = du[m] * a0[2] + dv[m] * a1[2];
+        projectionRow(
+            m,
+            pcx,
+            pcy,
+            pcz,
+            inv,
+            sigmaInv,
+            dnx + dny * rz - dnz * ry,
+            dny + dnz * rx - dnx * rz,
+            dnz + dnx * ry - dny * rx);
       }
-      cost += factor(2, count, true, linearize);
+      int total = count;
+      if (m0 >= 0) {
+        // d(p × r)/dr is the cross-product matrix of p
+        projectionRow(count, pcx, pcy, pcz, inv, sigmaInv, 0.0, nz, -ny);
+        projectionRow(count + 1, pcx, pcy, pcz, inv, sigmaInv, -nz, 0.0, nx);
+        projectionRow(count + 2, pcx, pcy, pcz, inv, sigmaInv, ny, -nx, 0.0);
+        total += 3;
+      }
+      cost += factor(2, total, true, linearize);
     }
     return cost;
   }

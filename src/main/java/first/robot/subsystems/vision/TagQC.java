@@ -114,7 +114,8 @@ public final class TagQC {
             distance = sizeRange;
           } else if (Math.abs(distance - sizeRange) > MAX_RANGE_DISAGREEMENT * sizeRange) {
             rejections.merge(Reason.RANGE_DISAGREES_WITH_SIZE, 1, Integer::sum);
-            distance = Double.NaN;
+            // Not NaN: downstream range gates (max range, range trust) must still see a range
+            distance = sizeRange;
           }
         }
       }

@@ -17,6 +17,7 @@ import org.wpilib.math.geometry.Pose3d;
 import org.wpilib.math.geometry.Rotation2d;
 import org.wpilib.math.geometry.Rotation3d;
 import org.wpilib.math.geometry.Transform2d;
+import org.wpilib.math.geometry.Transform3d;
 import org.wpilib.math.geometry.Translation3d;
 import org.wpilib.math.interpolation.TimeInterpolatableBuffer;
 import org.wpilib.math.optimization.Problem;
@@ -94,6 +95,11 @@ public class SlamEstimator {
     double y;
     double theta;
 
+    /** Chassis roll and pitch from the IMU at this keyframe (0 if none was given). */
+    double roll;
+
+    double pitch;
+
     Keyframe(double timestamp, Pose2d odometry, double gyroYaw, boolean gyroValid) {
       this.timestamp = timestamp;
       this.odometry = odometry;
@@ -113,6 +119,8 @@ public class SlamEstimator {
       c.x = x;
       c.y = y;
       c.theta = theta;
+      c.roll = roll;
+      c.pitch = pitch;
       return c;
     }
 
@@ -161,6 +169,9 @@ public class SlamEstimator {
     /** Set once the tag is known to have moved; the surveyed layout no longer pins it. */
     boolean layoutReleased;
 
+    /** Declared moved and not yet re-learned; the old layout prior is not evidence against it. */
+    boolean reacquiring;
+
     Landmark(Pose3d layoutPose, SlamConfig config) {
       layoutX = layoutPose.getX();
       layoutY = layoutPose.getY();
@@ -203,6 +214,7 @@ public class SlamEstimator {
       searchRemaining = o.searchRemaining;
       misfitStreak = o.misfitStreak;
       layoutReleased = o.layoutReleased;
+      reacquiring = o.reacquiring;
     }
 
     Landmark copy() {
@@ -226,10 +238,33 @@ public class SlamEstimator {
       int id, double x, double y, double yaw, double positionInfo, double yawInfo) {}
 
   private final SlamConfig config;
-  private final CameraModel[] cameras;
+
+  /** Camera models as configured (CAD mounts). */
+  private final CameraModel[] nominalCameras;
+
+  /** Solved rotation of each camera's true mount relative to its nominal one, in its own frame. */
+  private final Rotation3d[] mountCorrections;
+
+  /** Per camera, how many applied solves it has contributed sightings to. */
+  private final int[] mountSolves;
+
+  /** Per camera, the factor its noise is worse than configured (see {@link #updateNoiseScales}). */
+  private final double[] noiseScales;
+
+  /**
+   * Nominal cameras with {@link #mountCorrections} and {@link #noiseScales} applied; what every
+   * factor and gate uses.
+   */
+  private CameraModel[] cameras;
+
   private final Map<Integer, Landmark> landmarks = new LinkedHashMap<>();
 
   private final TimeInterpolatableBuffer<Pose2d> odometryBuffer;
+
+  /** Chassis roll and pitch from the IMU, if the robot provides them. */
+  private final TimeInterpolatableBuffer<Double> rollBuffer;
+
+  private final TimeInterpolatableBuffer<Double> pitchBuffer;
   private final TimeInterpolatableBuffer<Double> gyroBuffer;
   private final TreeMap<Double, Boolean> gyroValidHistory = new TreeMap<>();
   private final TimeInterpolatableBuffer<Double> travelBuffer;
@@ -252,6 +287,16 @@ public class SlamEstimator {
   private double anchorVarTrans;
   private double anchorVarRot;
   private boolean dirty = false;
+
+  /**
+   * False after {@link #resetPose} until a solve fits every tag in view. A wrong reset pose drags
+   * tags while the solver splits the difference; nothing may be learned or forgotten meanwhile.
+   */
+  private boolean mapVerified = true;
+
+  /** A {@link #resetPose} that arrived before any odometry, applied at the first sample. */
+  private Pose2d pendingReset = null;
+
   private CompletableFuture<SolveJob> inFlight = null;
   private int loopsInFlight = 0;
 
@@ -269,6 +314,13 @@ public class SlamEstimator {
 
   private SolveResult lastSolve = new SolveResult(ExitStatus.SUCCESS, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0);
   private int rejectedObservations = 0;
+
+  /** Sightings rejected, and the tags they were of, since the last accepted one. */
+  private int rejectedSinceAccept = 0;
+
+  private final java.util.Set<Integer> rejectedTagsSinceAccept = new java.util.HashSet<>();
+
+  private int relocalizations = 0;
   private int movedTagEvents = 0;
   private final List<Integer> qcIds = new ArrayList<>();
   private final List<Double> qcResidual = new ArrayList<>();
@@ -286,7 +338,13 @@ public class SlamEstimator {
    */
   public SlamEstimator(SlamConfig config, CameraModel[] cameras, Map<Integer, Pose3d> tagPoses) {
     this.config = config;
+    this.nominalCameras = cameras.clone();
     this.cameras = cameras.clone();
+    this.mountCorrections = new Rotation3d[cameras.length];
+    java.util.Arrays.fill(mountCorrections, Rotation3d.ZERO);
+    this.mountSolves = new int[cameras.length];
+    this.noiseScales = new double[cameras.length];
+    java.util.Arrays.fill(noiseScales, 1.0);
     for (var entry : tagPoses.entrySet()) {
       landmarks.put(entry.getKey(), new Landmark(entry.getValue(), config));
     }
@@ -294,6 +352,8 @@ public class SlamEstimator {
     gyroBuffer = TimeInterpolatableBuffer.createDoubleBuffer(config.historySecs);
     travelBuffer = TimeInterpolatableBuffer.createDoubleBuffer(config.historySecs);
     slipTravelBuffer = TimeInterpolatableBuffer.createDoubleBuffer(config.historySecs);
+    rollBuffer = TimeInterpolatableBuffer.createDoubleBuffer(config.historySecs);
+    pitchBuffer = TimeInterpolatableBuffer.createDoubleBuffer(config.historySecs);
     anchorVarTrans = sq(config.unknownStdDevMeters);
     anchorVarRot = sq(config.unknownStdDevRad);
   }
@@ -380,6 +440,11 @@ public class SlamEstimator {
       kf.slipTravel = totalSlipTravel;
       keyframes.add(kf);
       setAnchorFrom(kf, anchorVarTrans, anchorVarRot);
+      if (pendingReset != null) {
+        Pose2d pose = pendingReset;
+        pendingReset = null;
+        resetPose(pose);
+      }
       return;
     }
 
@@ -394,6 +459,17 @@ public class SlamEstimator {
   }
 
   /**
+   * Adds a chassis roll and pitch sample from the IMU (robot frame, radians, level = 0). The
+   * chassis tips on its suspension and bumpers as it accelerates, and over bumps; each camera ray
+   * is cast from the tilted chassis instead of a level one. Optional: without samples the robot is
+   * level.
+   */
+  public void addChassisTilt(double timestamp, double rollRad, double pitchRad) {
+    rollBuffer.addSample(timestamp, rollRad);
+    pitchBuffer.addSample(timestamp, pitchRad);
+  }
+
+  /**
    * Adds tag observations. Observations may arrive late and out of order (cameras have latency);
    * they are attached to the keyframe at their capture time, creating one if needed.
    */
@@ -404,6 +480,7 @@ public class SlamEstimator {
       if (!Double.isFinite(obs.bearingRad())) continue;
       if (obs.rangeMeters() > cameras[obs.cameraIndex()].maxRangeMeters()) continue;
       if (config.dropBeyondRangeTrust && obs.rangeMeters() > config.rangeTrustMeters) continue;
+      if (config.cameraTimingStdDevSecs > 0) obs = withTimingNoise(obs);
 
       Keyframe kf = findOrInsertKeyframe(obs.timestampSecs());
       if (kf == null) continue;
@@ -415,11 +492,23 @@ public class SlamEstimator {
         // being rejected, the robot is lost, not the tag
         boolean othersAgree =
             lastAcceptedTag != obs.tagId() && obs.timestampSecs() - lastAcceptedTime < 0.5;
-        if (othersAgree && ++lm.rejectStreak >= config.movedTagRejections && config.mapTags) {
+        if (othersAgree
+            && ++lm.rejectStreak >= config.movedTagRejections
+            && config.mapTags
+            && mapVerified) {
           forgetTag(obs.tagId(), lm);
+        }
+        rejectedSinceAccept++;
+        rejectedTagsSinceAccept.add(obs.tagId());
+        if (rejectedSinceAccept >= config.relocalizeRejections
+            && rejectedTagsSinceAccept.size() >= 2
+            && obs.timestampSecs() - lastAcceptedTime > config.relocalizeSecs) {
+          relocalize();
         }
         continue;
       }
+      rejectedSinceAccept = 0;
+      rejectedTagsSinceAccept.clear();
       lm.rejectStreak = 0;
       lastAcceptedTag = obs.tagId();
       lastAcceptedTime = obs.timestampSecs();
@@ -438,6 +527,12 @@ public class SlamEstimator {
       inFlight.join();
       inFlight = null;
     }
+    if (latestTimestamp == Double.NEGATIVE_INFINITY) {
+      // No odometry yet to anchor the reset to
+      pendingReset = pose;
+      return;
+    }
+    mapVerified = false;
     keyframes.clear();
     if (latestGyroValid) {
       gyroOffset = pose.getRotation().getRadians() - latestGyroYaw;
@@ -452,6 +547,35 @@ public class SlamEstimator {
     dirty = false;
   }
 
+  /**
+   * Every tag disagrees with the pose: drop the window and bootstrap again from vision alone, as at
+   * boot. The map is frozen until a solve fits again.
+   */
+  private void relocalize() {
+    if (inFlight != null) {
+      inFlight.join();
+      inFlight = null;
+    }
+    keyframes.clear();
+    Keyframe kf = new Keyframe(latestTimestamp, latestOdometry, latestGyroYaw, latestGyroValid);
+    kf.travel = totalTravel;
+    kf.slipTravel = totalSlipTravel;
+    kf.setPose(getEstimatedPose());
+    keyframes.add(kf);
+    setAnchorFrom(kf, sq(config.unknownStdDevMeters), sq(config.unknownStdDevRad));
+    status = Status.UNKNOWN;
+    mapVerified = false;
+    rejectedSinceAccept = 0;
+    rejectedTagsSinceAccept.clear();
+    relocalizations++;
+    dirty = false;
+  }
+
+  /** How many times the robot was declared lost and re-localized from vision alone. */
+  public int getRelocalizations() {
+    return relocalizations;
+  }
+
   /** Restores every tag to its surveyed field-layout position and certainty. */
   public void resetMap() {
     for (var lm : landmarks.values()) {
@@ -464,6 +588,7 @@ public class SlamEstimator {
       lm.y = lm.layoutY;
       lm.yaw = lm.layoutYaw;
       lm.layoutReleased = false;
+      lm.reacquiring = false;
       lm.misfitStreak = 0;
     }
     dirty = true;
@@ -482,6 +607,7 @@ public class SlamEstimator {
     lm.rejectStreak = 0;
     lm.misfitStreak = 0;
     lm.layoutReleased = true;
+    lm.reacquiring = true;
     lm.searchRemaining = config.movedTagReacquireObservations;
     movedTagEvents++;
     lastMovedTag = id;
@@ -681,9 +807,66 @@ public class SlamEstimator {
       lm.yaw = entry.getValue().yaw;
     }
     gyroOffset = job.gyroOffset;
+    if (job.mountSteps != null) {
+      for (int c = 0; c < cameras.length; c++) {
+        if (job.camerasSeen[c]) mountSolves[c]++;
+      }
+      for (int c = 0; c < cameras.length; c++) {
+        var step = job.mountSteps[c];
+        mountCorrections[c] =
+            new Rotation3d(step[0], step[1], step[2]).rotateBy(mountCorrections[c]);
+      }
+    }
     odometryScale = job.odometryScale;
     status = Status.LOCALIZED;
+    if (config.adaptCameraNoise) updateNoiseScales();
+    for (int c = 0; c < cameras.length; c++) {
+      var cam = nominalCameras[c];
+      double k = noiseScales[c];
+      cameras[c] =
+          new CameraModel(
+              cam.name(),
+              cam.robotToCamera().plus(new Transform3d(Translation3d.ZERO, mountCorrections[c])),
+              cam.bearingStdDevRad() * k,
+              cam.rangeStdDevBaseMeters() * k,
+              cam.rangeStdDevPerMeterSq() * k,
+              cam.maxRangeMeters(),
+              cam.cornerStdDev() * k);
+    }
     detectMovedTags();
+  }
+
+  /**
+   * Moves each camera's noise scale toward the one that makes its median whitened residual over the
+   * window 1. A camera noisier than configured would otherwise be trusted too much: its noise is
+   * absorbed into the mount calibration and the learned map, and the reported σ is too small. Only
+   * ever inflates the configured noise.
+   */
+  private void updateNoiseScales() {
+    // A window's fit absorbs part of the noise: a correctly modeled camera's median whitened
+    // corner residual measured about 0.7 in simulation
+    final double FITTED_RESIDUAL = 0.7;
+    List<List<Double>> errors = new ArrayList<>();
+    for (int c = 0; c < cameras.length; c++) errors.add(new ArrayList<>());
+    for (var kf : keyframes) {
+      for (var obs : kf.observations) {
+        // Corners only: a far tag's center bearing averages its corners' noise
+        if (!useCorners(config, obs)) continue;
+        double e = whitenedError(kf, landmarks.get(obs.tagId()), obs);
+        if (Double.isFinite(e)) errors.get(obs.cameraIndex()).add(e);
+      }
+    }
+    for (int c = 0; c < cameras.length; c++) {
+      var e = errors.get(c);
+      if (e.size() < 10) continue;
+      e.sort(null);
+      double median = e.get(e.size() / 2);
+      noiseScales[c] =
+          Math.clamp(
+              noiseScales[c] * Math.pow(median / FITTED_RESIDUAL, config.cameraNoiseAdaptRate),
+              1.0,
+              config.maxCameraNoiseScale);
+    }
   }
 
   /**
@@ -707,6 +890,7 @@ public class SlamEstimator {
         }
       }
     }
+    boolean allFit = true;
     for (var entry : fit.entrySet()) {
       int id = entry.getKey();
       Landmark lm = landmarks.get(id);
@@ -735,16 +919,21 @@ public class SlamEstimator {
       double priorY =
           (lm.layoutInfo * release * lm.layoutY + lm.learnedInfo * lm.learnedY) / priorInfo;
       double disagreement = Math.hypot(lm.x - priorX, lm.y - priorY) * Math.sqrt(priorInfo);
-      boolean pulledAway = disagreement > config.movedTagPriorSigma;
+      // A forgotten tag's prior is still the old layout until its new spot has been learned
+      if (lm.reacquiring && lm.learnedInfo >= lm.layoutInfo) lm.reacquiring = false;
+      boolean pulledAway = !lm.reacquiring && disagreement > config.movedTagPriorSigma;
 
       qcIds.add(id);
       qcResidual.add(mean);
       qcDisagreement.add(disagreement);
+      // Relative tests only: a slightly wrong camera model makes every tag fit equally badly
+      if (fitsBadly || pulledAway) allFit = false;
       lm.misfitStreak = (fitsBadly || pulledAway) ? lm.misfitStreak + 1 : 0;
-      if (lm.misfitStreak >= config.movedTagMisfitSolves) {
+      if (lm.misfitStreak >= config.movedTagMisfitSolves && mapVerified) {
         forgetTag(id, lm);
       }
     }
+    if (!fit.isEmpty() && allFit) mapVerified = true;
   }
 
   /** RMS whitened residual of one observation at the current estimate, in σ. */
@@ -754,6 +943,7 @@ public class SlamEstimator {
     double s = Math.sin(kf.theta);
     if (useCorners(config, obs)) {
       Rotation3d inverse = cam.robotToCamera().getRotation().inverse();
+      Rotation3d untilt = new Rotation3d(kf.roll, kf.pitch, 0.0).inverse();
       double sigma = cam.cornerStdDev() * obs.stdDevScale();
       double cy = Math.cos(lm.yaw);
       double sy = Math.sin(lm.yaw);
@@ -764,10 +954,9 @@ public class SlamEstimator {
         double dx = lm.x + cy * q.getX() - sy * q.getY() - kf.x;
         double dy = lm.y + sy * q.getX() + cy * q.getY() - kf.y;
         Translation3d p =
-            new Translation3d(
-                    c * dx + s * dy - cam.robotToCamera().getX(),
-                    -s * dx + c * dy - cam.robotToCamera().getY(),
-                    lm.z + q.getZ() - cam.robotToCamera().getZ())
+            new Translation3d(c * dx + s * dy, -s * dx + c * dy, lm.z + q.getZ())
+                .rotateBy(untilt)
+                .minus(cam.robotToCamera().getTranslation())
                 .rotateBy(inverse);
         if (p.getX() <= 1e-3) return Double.NaN;
         sum += sq((-p.getY() / p.getX() - m[2 * k]) / sigma);
@@ -784,6 +973,41 @@ public class SlamEstimator {
     double py = -Math.sin(camYaw) * rx + Math.cos(camYaw) * ry;
     double bearingError = MathUtil.angleModulus(obs.bearingRad() - Math.atan2(py, px));
     return Math.abs(bearingError) / bearingStdDev(config, cam, obs);
+  }
+
+  /**
+   * Inflates a sighting's noise by how far the image moves over the camera's timing uncertainty at
+   * the robot's speed then: a frame stamped a few ms off is fine parked and centimeters off at full
+   * speed or mid-spin.
+   */
+  private TagObservation withTimingNoise(TagObservation obs) {
+    double h = 0.02;
+    double t0 = obs.timestampSecs() - h;
+    double t1 = Math.min(obs.timestampSecs() + h, latestTimestamp);
+    var p0 = odometryBuffer.getSample(t0);
+    var p1 = odometryBuffer.getSample(t1);
+    var g0 = gyroBuffer.getSample(t0);
+    var g1 = gyroBuffer.getSample(t1);
+    if (t1 - t0 < 1e-3 || p0.isEmpty() || p1.isEmpty()) return obs;
+    double speed = p0.get().getTranslation().getDistance(p1.get().getTranslation()) / (t1 - t0);
+    double omega =
+        g0.isPresent() && g1.isPresent()
+            ? Math.abs(MathUtil.angleModulus(g1.get() - g0.get())) / (t1 - t0)
+            : Math.abs(p1.get().getRotation().minus(p0.get().getRotation()).getRadians())
+                / (t1 - t0);
+    double range = Double.isFinite(obs.rangeMeters()) ? Math.max(obs.rangeMeters(), 0.5) : 3.0;
+    double tau = config.cameraTimingStdDevSecs;
+    // Image motion in normalized units (radians of view angle)
+    double motion = Math.hypot(omega * tau, speed * tau / range);
+    double sigma = cameras[obs.cameraIndex()].cornerStdDev() * obs.stdDevScale();
+    return new TagObservation(
+        obs.timestampSecs(),
+        obs.cameraIndex(),
+        obs.tagId(),
+        obs.bearingRad(),
+        obs.rangeMeters(),
+        obs.stdDevScale() * Math.sqrt(1.0 + sq(motion / sigma)),
+        obs.corners());
   }
 
   /** Waits for any in-flight solve and applies it. For tests and shutdown. */
@@ -811,6 +1035,14 @@ public class SlamEstimator {
     final int rejectedObservations;
     double gyroOffset;
     double odometryScale;
+    final Rotation3d[] mountCorrections;
+
+    final double[] mountStepStdDevs;
+    final boolean[] camerasSeen;
+
+    /** Per camera, the (roll, pitch, yaw) this solve moved its mount correction by; or null. */
+    double[][] mountSteps;
+
     boolean localized = false;
     SolveResult lastSolve;
 
@@ -827,7 +1059,25 @@ public class SlamEstimator {
       anchorVarTrans = estimator.anchorVarTrans;
       anchorVarRot = estimator.anchorVarRot;
       config = estimator.config.copy();
-      cameras = estimator.cameras;
+      cameras = estimator.cameras.clone();
+      mountCorrections = estimator.mountCorrections.clone();
+      mountStepStdDevs = new double[cameras.length];
+      camerasSeen = new boolean[cameras.length];
+      int[] corners = new int[cameras.length];
+      for (var kf : keyframes) {
+        for (var obs : kf.observations) {
+          if (useCorners(config, obs)) corners[obs.cameraIndex()]++;
+        }
+      }
+      double n = estimator.config.mountAnnealSolves;
+      for (int c = 0; c < cameras.length; c++) {
+        // Too few corners to say anything about the mount: hold it, or it only loosens the poses
+        camerasSeen[c] = corners[c] >= config.mountMinCornerObservations;
+        mountStepStdDevs[c] =
+            camerasSeen[c]
+                ? config.mountStepStdDevRad * Math.sqrt(n / (n + estimator.mountSolves[c]))
+                : 1e-9;
+      }
       rejectedObservations = estimator.rejectedObservations;
       gyroOffset = estimator.gyroOffset;
       odometryScale = estimator.odometryScale;
@@ -864,7 +1114,9 @@ public class SlamEstimator {
                 anchorVarTrans,
                 anchorVarRot,
                 gyroOffset,
-                odometryScale);
+                odometryScale,
+                mountCorrections);
+        gn.mountStepStdDevs = mountStepStdDevs;
         long solveStart = System.nanoTime();
         GaussNewtonSolver.Result result = gn.solve();
         long solveEnd = System.nanoTime();
@@ -886,6 +1138,13 @@ public class SlamEstimator {
               lm.y = x[t + 1];
               lm.yaw = x[t + 2];
               t += 3;
+            }
+          }
+          if (gn.mountIndex >= 0) {
+            mountSteps = new double[cameras.length][];
+            for (int c = 0; c < cameras.length; c++) {
+              int m = gn.mountIndex + 3 * c;
+              mountSteps[c] = new double[] {x[m], x[m + 1], x[m + 2]};
             }
           }
           localized = true;
@@ -1140,6 +1399,8 @@ public class SlamEstimator {
     double sumX = 0.0;
     double sumY = 0.0;
     int count = 0;
+    // Tag positions in the robot frame (p) and the field (q), for solving heading as well
+    List<double[]> pq = new ArrayList<>();
     for (var obs : seed.observations) {
       if (!rangeUsable(config, obs)) continue;
       Landmark lm = landmarks.get(obs.tagId());
@@ -1154,9 +1415,19 @@ public class SlamEstimator {
       sumX += lm.x - (Math.cos(theta) * tx - Math.sin(theta) * ty);
       sumY += lm.y - (Math.sin(theta) * tx + Math.cos(theta) * ty);
       count++;
+      pq.add(new double[] {tx, ty, lm.x, lm.y});
     }
     if (count == 0) {
       return false;
+    }
+    double[] fit = rigidFit(pq);
+    if (fit != null) {
+      // Two or more tags spread apart fix heading too: the gyro offset may be anything (a wrong
+      // reset, or none yet)
+      theta = unwrapNear(fit[2], theta);
+      sumX = fit[0] * count;
+      sumY = fit[1] * count;
+      gyroOffset += theta - seed.theta;
     }
 
     // Rigidly move the whole window so the seed keyframe lands on the bootstrapped pose
@@ -1174,6 +1445,42 @@ public class SlamEstimator {
     anchorVarTrans = sq(config.bootstrapStdDevMeters);
     anchorVarRot = sq(config.bootstrapStdDevRad);
     return true;
+  }
+
+  /**
+   * The 2D rotation and translation that best carry robot-frame points p onto field points q (least
+   * squares), as {x, y, θ}; null if they are too close together to fix a rotation. Each entry is
+   * {px, py, qx, qy}.
+   */
+  static double[] rigidFit(List<double[]> pq) {
+    if (pq.size() < 2) return null;
+    double pcx = 0;
+    double pcy = 0;
+    double qcx = 0;
+    double qcy = 0;
+    for (var e : pq) {
+      pcx += e[0] / pq.size();
+      pcy += e[1] / pq.size();
+      qcx += e[2] / pq.size();
+      qcy += e[3] / pq.size();
+    }
+    double dot = 0;
+    double cross = 0;
+    double spread = 0;
+    for (var e : pq) {
+      double px = e[0] - pcx;
+      double py = e[1] - pcy;
+      double qx = e[2] - qcx;
+      double qy = e[3] - qcy;
+      dot += px * qx + py * qy;
+      cross += px * qy - py * qx;
+      spread += px * px + py * py;
+    }
+    if (spread < 0.25) return null;
+    double theta = Math.atan2(cross, dot);
+    double c = Math.cos(theta);
+    double s = Math.sin(theta);
+    return new double[] {qcx - (c * pcx - s * pcy), qcy - (s * pcx + c * pcy), theta};
   }
 
   /**
@@ -1202,7 +1509,7 @@ public class SlamEstimator {
         Math.min(varTrans, sq(config.unknownStdDevMeters)),
         Math.min(varRot, sq(config.unknownStdDevRad)));
 
-    if (config.mapTags && status == Status.LOCALIZED) {
+    if (config.mapTags && status == Status.LOCALIZED && mapVerified) {
       double maxInfo = 1.0 / sq(config.tagMinStdDevMeters);
       for (var obs : removed.observations) {
         Landmark lm = landmarks.get(obs.tagId());
@@ -1280,6 +1587,16 @@ public class SlamEstimator {
   /** Returns the solved field heading at which the gyro reads zero. */
   public double getGyroOffset() {
     return gyroOffset;
+  }
+
+  /** Returns each camera's noise scale: how much noisier it has proven than configured. */
+  public double[] getCameraNoiseScales() {
+    return noiseScales.clone();
+  }
+
+  /** Returns each camera's solved mount correction (roll, pitch, yaw in its own frame). */
+  public Rotation3d[] getMountCorrections() {
+    return mountCorrections.clone();
   }
 
   /** Returns the solved wheel odometry scale (1.0 = wheels report true distance). */
@@ -1364,8 +1681,10 @@ public class SlamEstimator {
       return null;
     }
     if (timestamp > latestTimestamp + config.keyframeMergeWindowSecs) {
-      // From the future relative to odometry; clamp to the latest sample
+      // From the future relative to odometry; clamp to the latest sample, merging like any other
       timestamp = latestTimestamp;
+      Keyframe newest = keyframes.get(keyframes.size() - 1);
+      if (latestTimestamp - newest.timestamp <= config.keyframeMergeWindowSecs) return newest;
     }
     return insertKeyframe(timestamp);
   }
@@ -1382,6 +1701,8 @@ public class SlamEstimator {
     Keyframe kf = new Keyframe(timestamp, odom.get(), gyro.get(), gyroValid);
     kf.travel = travelBuffer.getSample(timestamp).orElse(totalTravel);
     kf.slipTravel = slipTravelBuffer.getSample(timestamp).orElse(totalSlipTravel);
+    kf.roll = rollBuffer.getSample(timestamp).orElse(0.0);
+    kf.pitch = pitchBuffer.getSample(timestamp).orElse(0.0);
     int index = 0;
     while (index < keyframes.size() && keyframes.get(index).timestamp < timestamp) {
       index++;

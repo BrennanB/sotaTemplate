@@ -49,7 +49,9 @@ public class Drive implements Mechanism {
       Pose2d odometryPose,
       double gyroYawRad,
       boolean gyroConnected,
-      boolean slipping) {}
+      boolean slipping,
+      double rollRad,
+      double pitchRad) {}
 
   // TunerConstants doesn't include these constants, so they are declared locally
   /**
@@ -199,7 +201,9 @@ public class Drive implements Mechanism {
               pose,
               rawGyroYaw,
               gyroInputs.connected,
-              tractionResult.slipping()));
+              tractionResult.slipping(),
+              gyroInputs.rollRad,
+              gyroInputs.pitchRad));
     }
 
     // Update gyro alert

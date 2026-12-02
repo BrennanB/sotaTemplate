@@ -23,17 +23,17 @@
 <line x1="770.0" y1="96" x2="770.0" y2="250" stroke="#e1e0d9" stroke-width="1"/>
 <text x="770" y="268" fill="#898781" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="middle">1.2 cm</text>
 <text x="24" y="138" fill="#0b0b0b" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" font-weight="500" text-anchor="start">30 fps, 1000 px</text>
-<path d="M230.0 104.0 H586.0 Q590.0 104.0 590.0 108.0 V118.0 Q590.0 122.0 586.0 122.0 H230.0 Z" fill="#eb6834"/>
-<text x="596" y="117" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.8 cm</text>
-<path d="M230.0 124.0 H586.0 Q590.0 124.0 590.0 128.0 V138.0 Q590.0 142.0 586.0 142.0 H230.0 Z" fill="#1baf7a"/>
-<text x="596" y="137" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.8 cm</text>
-<path d="M230.0 144.0 H586.0 Q590.0 144.0 590.0 148.0 V158.0 Q590.0 162.0 586.0 162.0 H230.0 Z" fill="#2a78d6"/>
-<text x="596" y="157" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.8 cm</text>
+<path d="M230.0 104.0 H566.3 Q570.3 104.0 570.3 108.0 V118.0 Q570.3 122.0 566.3 122.0 H230.0 Z" fill="#eb6834"/>
+<text x="576" y="117" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.76 cm</text>
+<path d="M230.0 124.0 H554.2 Q558.2 124.0 558.2 128.0 V138.0 Q558.2 142.0 554.2 142.0 H230.0 Z" fill="#1baf7a"/>
+<text x="564" y="137" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.73 cm</text>
+<path d="M230.0 144.0 H542.2 Q546.2 144.0 546.2 148.0 V158.0 Q546.2 162.0 542.2 162.0 H230.0 Z" fill="#2a78d6"/>
+<text x="552" y="157" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.7 cm</text>
 <text x="24" y="222" fill="#0b0b0b" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" font-weight="500" text-anchor="start">100 fps, 2× Limelight 4</text>
-<path d="M230.0 188.0 H766.0 Q770.0 188.0 770.0 192.0 V202.0 Q770.0 206.0 766.0 206.0 H230.0 Z" fill="#eb6834"/>
-<text x="776" y="201" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">1.2 cm</text>
-<path d="M230.0 208.0 H676.0 Q680.0 208.0 680.0 212.0 V222.0 Q680.0 226.0 676.0 226.0 H230.0 Z" fill="#1baf7a"/>
-<text x="686" y="221" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">1.0 cm</text>
-<path d="M230.0 228.0 H586.0 Q590.0 228.0 590.0 232.0 V242.0 Q590.0 246.0 586.0 246.0 H230.0 Z" fill="#2a78d6"/>
-<text x="596" y="241" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.8 cm</text>
+<path d="M230.0 188.0 H702.3 Q706.3 188.0 706.3 192.0 V202.0 Q706.3 206.0 702.3 206.0 H230.0 Z" fill="#eb6834"/>
+<text x="712" y="201" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">1.1 cm</text>
+<path d="M230.0 208.0 H646.3 Q650.3 208.0 650.3 212.0 V222.0 Q650.3 226.0 646.3 226.0 H230.0 Z" fill="#1baf7a"/>
+<text x="656" y="221" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.93 cm</text>
+<path d="M230.0 228.0 H614.8 Q618.8 228.0 618.8 232.0 V242.0 Q618.8 246.0 614.8 246.0 H230.0 Z" fill="#2a78d6"/>
+<text x="625" y="241" fill="#52514e" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="400" text-anchor="start">0.86 cm</text>
 </svg>

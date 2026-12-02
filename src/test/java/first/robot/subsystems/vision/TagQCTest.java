@@ -2,7 +2,6 @@ package first.robot.subsystems.vision;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -111,10 +110,10 @@ class TagQCTest {
   }
 
   @Test
-  void rangeThatDisagreesWithApparentSizeIsDropped() {
+  void rangeThatDisagreesWithApparentSizeIsReplacedBySizeRange() {
     var result = check(tag(1, square(2.0), 6.0, 0.0));
     var accepted = result.accepted().get(0);
-    assertFalse(Double.isFinite(accepted.distanceMeters()));
+    assertEquals(2.0, accepted.distanceMeters(), 0.2, "the size range replaces the bad PnP one");
     assertTrue(accepted.corners() != null, "corners are fine; only the range is suspect");
     assertEquals(1, result.rejections().get(TagQC.Reason.RANGE_DISAGREES_WITH_SIZE));
   }

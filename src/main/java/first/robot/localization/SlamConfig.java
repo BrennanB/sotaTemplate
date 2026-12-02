@@ -124,6 +124,55 @@ public final class SlamConfig implements Cloneable {
   /** Rotation noise per radian turned while the gyro is disconnected. */
   public double odometryRotStdDevPerRad = 0.1;
 
+  // ---- Camera mount calibration ----
+
+  /**
+   * Solve a small rotation correction (roll, pitch, yaw) per camera online. A mount measured from
+   * CAD is typically off by half a degree, which with the robot held flat on the floor otherwise
+   * shows up as tens of centimeters of range error. Gauss-Newton solver only.
+   */
+  public boolean calibrateMounts = true;
+
+  /** Prior σ on each camera's total mount correction: how far off the CAD mount may be. */
+  public double mountPriorStdDevRad = Math.toRadians(3.0);
+
+  /**
+   * How far one solve may move a mount correction from the previous solve's, 1σ. Small, so the
+   * correction averages over many windows instead of chasing one window's noise.
+   */
+  public double mountStepStdDevRad = Math.toRadians(0.005);
+
+  /**
+   * The mount step shrinks as sqrt(n / (n + solves)) once a camera has contributed to this many
+   * solves: quick to converge after boot, then settled instead of wandering with each window's
+   * noise.
+   */
+  public double mountAnnealSolves = 500;
+
+  /** A camera's mount is only adjusted by windows holding at least this many of its tag corners. */
+  public int mountMinCornerObservations = 20;
+
+  // ---- Camera noise ----
+
+  /**
+   * Inflate a camera's configured noise when its residuals show it is noisier (blur, bad
+   * calibration, a dirty lens). Overconfident noise lets the mount calibration and the map chase
+   * the noise.
+   */
+  public boolean adaptCameraNoise = true;
+
+  /** Fraction (in log space) of the way each solve moves a noise scale toward its measured one. */
+  public double cameraNoiseAdaptRate = 0.05;
+
+  /** Largest factor a camera's configured noise may be inflated by. */
+  public double maxCameraNoiseScale = 5.0;
+
+  /**
+   * How far off a camera frame's timestamp may be, 1σ (exposure, transport, clock sync). Sightings
+   * taken while moving fast or turning get noisier by the image motion this causes. 0 disables.
+   */
+  public double cameraTimingStdDevSecs = 0.005;
+
   // ---- Gyro factor (absolute yaw = gyro yaw + solved field offset) ----
 
   /** Noise on each gyro yaw sample. */
@@ -251,6 +300,16 @@ public final class SlamConfig implements Cloneable {
    * (the Schur complement of the solve's Hessian, which Sleipnir's iteration callback exposes).
    */
   public double windowPriorStdDevRad = Math.toRadians(1.0);
+
+  /**
+   * The robot is declared lost (and re-localized from vision alone) when nothing has been accepted
+   * for this long while at least {@link #relocalizeRejections} sightings of two or more different
+   * tags were rejected: a wrong reset pose, or a collision the slip detector missed.
+   */
+  public double relocalizeSecs = 1.0;
+
+  /** See {@link #relocalizeSecs}. */
+  public int relocalizeRejections = 20;
 
   /** Translation σ after {@link SlamEstimator#resetPose}. */
   public double resetStdDevMeters = 0.05;

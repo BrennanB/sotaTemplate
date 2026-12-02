@@ -90,7 +90,63 @@ public final class SyntheticMatch {
       double verticalFovRad,
       double tagSize,
       double focalPx,
-      long seed) {}
+      long seed,
+      double tiltRadPerMps2) {
+    /** A rigid chassis: no tilt under acceleration. */
+    public Params(
+        double durationSecs,
+        DoubleFunction<Map<Integer, Pose3d>> tagsAt,
+        CameraModel[] cameras,
+        double cornerNoisePx,
+        double odometryScale,
+        double gyroOffsetRad,
+        double fps,
+        double latencySecs,
+        double horizontalFovRad,
+        double verticalFovRad,
+        double tagSize,
+        double focalPx,
+        long seed) {
+      this(
+          durationSecs,
+          tagsAt,
+          cameras,
+          cornerNoisePx,
+          odometryScale,
+          gyroOffsetRad,
+          fps,
+          latencySecs,
+          horizontalFovRad,
+          verticalFovRad,
+          tagSize,
+          focalPx,
+          seed,
+          0.0);
+    }
+  }
+
+  /**
+   * The chassis at time t, tilted on its suspension and bumpers by its acceleration: pitched back
+   * when speeding up, rolled outward in a turn.
+   */
+  static Pose3d tiltedPose(double t, double tiltRadPerMps2) {
+    Pose2d pose = truePose(t);
+    if (tiltRadPerMps2 == 0.0) return new Pose3d(pose);
+    double h = 0.01;
+    Translation2d a =
+        truePose(t + h)
+            .getTranslation()
+            .minus(truePose(t).getTranslation().times(2))
+            .plus(truePose(t - h).getTranslation())
+            .div(h * h)
+            .rotateBy(pose.getRotation().unaryMinus());
+    return new Pose3d(
+        pose.getX(),
+        pose.getY(),
+        0.0,
+        new Rotation3d(
+            a.getY() * tiltRadPerMps2, a.getX() * tiltRadPerMps2, pose.getRotation().getRadians()));
+  }
 
   private SyntheticMatch() {}
 
@@ -183,7 +239,7 @@ public final class SyntheticMatch {
       int frame,
       Params p) {
     List<Integer> ids = new ArrayList<>(tags.keySet());
-    Pose3d cameraPose = new Pose3d(robot).transformBy(camera.robotToCamera());
+    Pose3d cameraPose = tiltedPose(t, p.tiltRadPerMps2()).transformBy(camera.robotToCamera());
     double h = p.tagSize() / 2.0;
     double[][] signs = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
     List<RawFiducial> out = new ArrayList<>();

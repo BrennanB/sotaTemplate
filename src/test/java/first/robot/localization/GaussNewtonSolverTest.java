@@ -58,6 +58,9 @@ class GaussNewtonSolverTest {
       kf.theta = odometry.getRotation().getRadians() + 0.01;
       kf.travel = 0.3 * i;
       kf.slipTravel = 0.05 * i;
+      // A tilted chassis on every keyframe but the first, so the level path is covered too
+      kf.roll = 0.01 * i;
+      kf.pitch = -0.015 * i;
       double[] corners = {-0.16, -0.03, -0.11, -0.03, -0.11, 0.02, -0.16, 0.02};
       kf.observations.add(new TagObservation(kf.timestamp, 0, 1, 0.15, 4.0, 1.2, corners));
       kf.observations.add(new TagObservation(kf.timestamp, 0, 2, -0.2, 3.6, 1.0));
@@ -65,11 +68,23 @@ class GaussNewtonSolverTest {
       keyframes.add(kf);
     }
     return new GaussNewtonSolver(
-        keyframes, tags, config, CAMERAS, 0.0, 0.0, 0.0, 1e-4, 1e-4, -0.02, 1.01);
+        keyframes,
+        tags,
+        config,
+        CAMERAS,
+        0.0,
+        0.0,
+        0.0,
+        1e-4,
+        1e-4,
+        -0.02,
+        1.01,
+        new Rotation3d[] {new Rotation3d(0.01, -0.02, 0.005)});
   }
 
   private static void checkGradient(SlamConfig config) {
     var solver = problem(config);
+    solver.mountStepStdDevs = new double[] {config.mountStepStdDevRad};
     var rng = new Random(7);
     double[] x = solver.state.clone();
     for (int k = 0; k < x.length; k++) x[k] += 0.02 * rng.nextGaussian();
@@ -107,10 +122,18 @@ class GaussNewtonSolverTest {
   }
 
   @Test
+  void gradientMatchesFiniteDifferencesWithoutMountCalibration() {
+    var config = new SlamConfig();
+    config.calibrateMounts = false;
+    checkGradient(config);
+  }
+
+  @Test
   void solveLowersTheCost() {
     var config = new SlamConfig();
     config.maxIterations = 10;
     var solver = problem(config);
+    solver.mountStepStdDevs = new double[] {config.mountStepStdDevRad};
     double before = solver.costAt(solver.state.clone());
     var result = solver.solve();
     assertTrue(result.cost() < before, result.cost() + " < " + before);

@@ -25,6 +25,11 @@ public interface GyroIO {
     /** Robot-frame leftward acceleration with gravity removed, in g. */
     public double accelerationYG = 0.0;
 
+    /** Chassis roll (about forward, right side down positive) and pitch (nose down positive). */
+    public double rollRad = 0.0;
+
+    public double pitchRad = 0.0;
+
     public double[] odometryYawTimestamps = new double[] {};
 
     /** Continuous (unwrapped) yaw samples, CCW positive. */

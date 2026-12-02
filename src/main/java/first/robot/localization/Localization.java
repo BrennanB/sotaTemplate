@@ -101,6 +101,9 @@ public class Localization {
           sample.gyroYawRad(),
           sample.gyroConnected(),
           sample.slipping());
+      if (sample.gyroConnected()) {
+        slam.addChassisTilt(sample.timestamp(), sample.rollRad(), sample.pitchRad());
+      }
     }
     slam.addObservations(observations);
 
@@ -126,6 +129,8 @@ public class Localization {
     Logger.recordOutput("Localization/Confidence/Confident", isConfident());
     Logger.recordOutput("Localization/GyroOffsetRad", slam.getGyroOffset());
     Logger.recordOutput("Localization/OdometryScale", slam.getOdometryScale());
+    Logger.recordOutput("Localization/MountCorrections", slam.getMountCorrections());
+    Logger.recordOutput("Localization/CameraNoiseScales", slam.getCameraNoiseScales());
     Logger.recordOutput("Localization/Keyframes", slam.getKeyframePoses());
     var qc = slam.getQcReport();
     Logger.recordOutput("Localization/QC/GateRejections", qc.gateRejections());
